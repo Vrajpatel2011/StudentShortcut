@@ -690,7 +690,7 @@ function renderSettings() {
                   <ol>
                     <li>Open <a href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noreferrer">Microsoft app registrations</a> and create an app.</li>
                     <li>Choose personal and school accounts.</li>
-                    <li>Add redirect URI <strong>http://localhost:3000/auth/microsoft/callback</strong>.</li>
+                    <li>Add redirect URI <strong>${window.location.origin}/auth/microsoft/callback</strong>.</li>
                     <li>Paste the Application (client) ID below.</li>
                   </ol>
                 </div>

@@ -13,10 +13,11 @@ const {
 const { createDemoStore } = require("./lib/demo");
 const { buildDayPlan, buildTimeline, answerLocally, answerWithModel } = require("./lib/planner");
 const { summarizeCourseGrades, overallFromCourses } = require("./lib/grades");
-const { authenticate, createUser, seedDemoAccount } = require("./lib/accounts");
+const { authenticate, createUser, seedDemoAccount, findUser, saveUserConnections } = require("./lib/accounts");
 const {
   microsoftConfigured,
   saveMicrosoftConfig,
+  redirectUri,
   createPkce,
   authorizeUrl,
   exchangeCode,
@@ -26,6 +27,7 @@ const {
   storeTokens,
   getValidAccessToken,
 } = require("./lib/microsoft");
+const { FileSessionStore } = require("./lib/session-store");
 const fs = require("fs");
 
 function loadEnvFile() {
@@ -48,18 +50,20 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
+app.set("trust proxy", 1);
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use(
   session({
     name: "studentshortcut.sid",
-    secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex"),
+    secret: process.env.SESSION_SECRET || "student-shortcut-session",
+    store: new FileSessionStore(),
     resave: false,
     saveUninitialized: false,
     cookie: {
       httpOnly: true,
       sameSite: "lax",
-      maxAge: 1000 * 60 * 60 * 12,
+      maxAge: 1000 * 60 * 60 * 24 * 14,
     },
   })
 );
@@ -306,12 +310,24 @@ async function startLiveSession(req, key, secret) {
   return user;
 }
 
+function persistConnections(req) {
+  if (!req.session.username) return;
+  saveUserConnections(req.session.username, {
+    microsoft: req.session.microsoft || null,
+    ai: req.session.ai || null,
+  });
+}
+
+function restoreConnections(req, account) {
+  req.session.microsoft = account?.microsoft || null;
+  req.session.ai = account?.ai || null;
+}
+
 function startDemoSession(req) {
   req.session.mode = "demo";
   req.session.credentials = null;
   req.session.demo = createDemoStore();
   req.session.user = req.session.demo.user;
-  req.session.microsoft = null;
 }
 
 app.get("/api/session", (req, res) => {
@@ -364,6 +380,7 @@ app.post("/api/login", async (req, res) => {
     } else {
       await startLiveSession(req, account.key, account.secret);
     }
+    restoreConnections(req, account);
     res.json({ ok: true, mode: req.session.mode, user: publicUser(req.session.user) });
   } catch (error) {
     sendError(res, error);
@@ -765,6 +782,7 @@ async function loadOneDriveFiles(req, ids) {
   }
 
   const token = await getValidAccessToken(req.session);
+  persistConnections(req);
   const files = [];
   for (const id of ids) {
     files.push(await downloadDriveFile(token, id));
@@ -797,12 +815,14 @@ app.post("/api/microsoft/demo-connect", requireAuth, (req, res) => {
     name: req.session.user?.name_display || "Demo Microsoft account",
     email: "vraj@school.edu",
   };
+  persistConnections(req);
   res.json(publicMicrosoft(req));
 });
 
 app.post("/api/microsoft/disconnect", requireAuth, (req, res) => {
   req.session.microsoft = null;
   req.session.microsoftAuth = null;
+  persistConnections(req);
   res.json({ ok: true, connected: false });
 });
 
@@ -812,8 +832,9 @@ app.get("/auth/microsoft/start", requireAuth, (req, res) => {
   }
   const pkce = createPkce();
   const state = crypto.randomBytes(16).toString("hex");
-  req.session.microsoftAuth = { state, verifier: pkce.verifier };
-  res.redirect(authorizeUrl({ state, challenge: pkce.challenge }));
+  const redirect = redirectUri(req);
+  req.session.microsoftAuth = { state, verifier: pkce.verifier, redirect };
+  res.redirect(authorizeUrl({ state, challenge: pkce.challenge, redirect }));
 });
 
 app.get("/auth/microsoft/callback", async (req, res) => {
@@ -823,9 +844,14 @@ app.get("/auth/microsoft/callback", async (req, res) => {
     if (!code || !state || state !== req.session.microsoftAuth?.state) {
       throw new Error("Microsoft sign-in could not be verified.");
     }
-    const tokens = await exchangeCode({ code, verifier: req.session.microsoftAuth.verifier });
+    const tokens = await exchangeCode({
+      code,
+      verifier: req.session.microsoftAuth.verifier,
+      redirect: req.session.microsoftAuth.redirect || redirectUri(req),
+    });
     const profile = await getMicrosoftProfile(tokens.access_token);
     storeTokens(req.session, tokens, profile);
+    persistConnections(req);
     req.session.microsoftAuth = null;
     res.send(`<!DOCTYPE html><html><body><script>
       if (window.opener) {
@@ -850,6 +876,7 @@ app.get("/api/microsoft/files", requireAuth, async (req, res) => {
       return res.json({ items: demoDriveItems(req, folderId), folderId });
     }
     const token = await getValidAccessToken(req.session);
+    persistConnections(req);
     const items = await listDriveItems(token, folderId);
     res.json({ items, folderId });
   } catch (error) {
@@ -861,6 +888,7 @@ app.post("/api/settings/ai", requireAuth, (req, res) => {
   const apiKey = String(req.body.apiKey || "").trim();
   if (!apiKey) {
     req.session.ai = null;
+    persistConnections(req);
     return res.json({ ok: true, hasAiKey: false });
   }
   req.session.ai = {
@@ -868,6 +896,7 @@ app.post("/api/settings/ai", requireAuth, (req, res) => {
     baseUrl: String(req.body.baseUrl || "https://api.openai.com/v1").trim(),
     model: String(req.body.model || "gpt-4o-mini").trim(),
   };
+  persistConnections(req);
   res.json({ ok: true, hasAiKey: true });
 });
 
@@ -877,5 +906,5 @@ app.get("*", (req, res) => {
 
 const port = Number(process.env.PORT) || 3000;
 app.listen(port, "0.0.0.0", () => {
-  console.log(`StudentShortcut is running at http://localhost:${port}`);
+  console.log(`StudentShortcut is running on port ${port}`);
 });
